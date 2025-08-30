@@ -4,7 +4,6 @@ using Microsoft.Extensions.Configuration;
 
 var configuration = new ConfigurationBuilder()
     .AddJsonFile("appsettings.json", optional: false, reloadOnChange: true)
-    //.AddJsonFile(Path.Combine(hostEnvironment.ContentRootPath, "appsettings.json"), optional: false, reloadOnChange: true)
     .Build();
 
 Console.WriteLine("Starting FoodyTelegramBot...");

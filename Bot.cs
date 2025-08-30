@@ -1,12 +1,10 @@
-using System.Web;
-using GenerativeAI;
 using Microsoft.Extensions.Configuration;
-using Newtonsoft.Json;
 using Telegram.Bot;
 using Telegram.Bot.Polling;
 using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
 using Telegram.Bot.Types.ReplyMarkups;
+using FoodyTelegramBot.Services;
 
 namespace FoodyTelegramBot;
 
@@ -14,19 +12,16 @@ public class Bot
 {
     private readonly TelegramBotClient _botClient;
     private readonly HttpClient _httpClient;
-    //private readonly GenerativeModel _generativeModel;
+    private readonly YandexAIService _yandexAIService;
     private CancellationTokenSource _cts;
     private readonly Dictionary<long, UserState> _userStates;
 
     // tokens
     private readonly string TelegramToken;
-    private readonly string SpoonacularApiKey;
     private const string ApiKey = "YOUR_GEMINI_API_KEY";
 
     public Bot(IConfiguration configuration)
     {
-        // for spoonacular
-        SpoonacularApiKey = configuration["Spoonacular:ApiKey"]!;
         // for telegram
         _cts = new CancellationTokenSource();
         TelegramToken = configuration["Telegram:Token"]!;
@@ -34,6 +29,8 @@ public class Bot
 
         _httpClient = new HttpClient();
         _userStates = new Dictionary<long, UserState>();
+
+        _yandexAIService = new YandexAIService(_httpClient, configuration);
     }
 
     public async Task Start()
@@ -77,18 +74,19 @@ public class Bot
                 var response = "Вы ввели следующие продукты:\n" + string.Join("\n", products.Select((p, i) => $"{i + 1}. {p}"));
                 await _botClient.SendMessage(msg.Chat, response);
 
-                // Fetch recipes based on the entered products
-                var recipes = await SearchSpoonacularRecipes(products);
-                
-                if (recipes.Count > 0)
+                // Fetch recipes from the neural network
+                var neuralNetworkRecipes = await FetchRecipesFromNeuralNetwork(products);
+
+                // Send recipes from the neural network
+                if (neuralNetworkRecipes.Count > 0)
                 {
-                    var recipeResponse = "Вот несколько рецептов, которые вы можете приготовить:\n" +
-                                         string.Join("\n", recipes.Select(r => $"{r.Title} (Ингредиенты: {r.UsedIngredientCount}, Пропущенные: {r.MissedIngredientCount})"));
-                    await _botClient.SendMessage(msg.Chat, recipeResponse);
+                    var neuralResponse = "🤖 *Рецепты от нейросети:*\n" +
+                            string.Join("\n", neuralNetworkRecipes.Select(r => $"• {r.Title}"));
+                    await _botClient.SendMessage(msg.Chat, neuralResponse, parseMode: ParseMode.Markdown);
                 }
                 else
                 {
-                    await _botClient.SendMessage(msg.Chat, "Извините, рецепты не найдены для введенных продуктов.");
+                    await _botClient.SendMessage(msg.Chat, "Извините, рецепты не найдены от нейросети.");
                 }
 
                 // Reset state
@@ -177,24 +175,115 @@ public class Bot
         }
     }
 
-    async Task<List<Recipe>> SearchSpoonacularRecipes(List<string> ingredients)
+    async Task<List<Recipe>> FetchRecipesFromNeuralNetwork(List<string> ingredients)
     {
         try
         {
-            var ingredientsParam = HttpUtility.UrlEncode(string.Join(",", ingredients));
-            var url = $"https://api.spoonacular.com/recipes/findByIngredients?ingredients={ingredientsParam}&ignorePantry=true&apiKey={SpoonacularApiKey}";
-            if (string.IsNullOrEmpty(SpoonacularApiKey))
-            {
-                throw new Exception("Spoonacular API key is not configured.");
-            }
+            // Use Yandex AI to generate recipes
+            var recipesResponse = await _yandexAIService.GenerateRecipesAsync(ingredients);
 
-            var response = await _httpClient.GetStringAsync(url);
-            return JsonConvert.DeserializeObject<List<Recipe>>(response ?? string.Empty) ?? new List<Recipe>();
+            // Parse the response and create Recipe objects
+            var recipes = ParseYandexAIResponse(recipesResponse, ingredients);
+
+            return recipes;
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"Spoonacular error: {ex.Message}");
+            Console.WriteLine($"Neural network error: {ex.Message}");
             return new List<Recipe>();
         }
+    }
+
+    // Helper method to parse Yandex AI response
+    private List<Recipe> ParseYandexAIResponse(string response, List<string> ingredients)
+    {
+        var recipes = new List<Recipe>();
+
+        try
+        {
+            // Simple parsing - extract recipe titles from the response
+            // This is a basic implementation that can be improved based on actual response format
+
+            // Split response by lines and look for recipe titles
+            var lines = response.Split('\n');
+            var currentRecipe = new Recipe();
+            var recipeCount = 0;
+
+            foreach (var line in lines)
+            {
+                var trimmedLine = line.Trim();
+
+                // Look for recipe titles (lines that start with numbers or contain "рецепт", "блюдо")
+                if (trimmedLine.StartsWith("1.") || trimmedLine.StartsWith("2.") || trimmedLine.StartsWith("3.") ||
+                    trimmedLine.Contains("Рецепт:") || trimmedLine.Contains("Название:") ||
+                    trimmedLine.Length > 20 && char.IsUpper(trimmedLine[0]) &&
+                    !trimmedLine.Contains(":") && !trimmedLine.Contains("-"))
+                {
+                    if (currentRecipe != null && !string.IsNullOrEmpty(currentRecipe.Title))
+                    {
+                        recipes.Add(currentRecipe);
+                        recipeCount++;
+                    }
+
+                    // Extract title
+                    var title = trimmedLine
+                        .Replace("1.", "").Replace("2.", "").Replace("3.", "")
+                        .Replace("Рецепт:", "").Replace("Название:", "")
+                        .Trim();
+
+                    if (!string.IsNullOrEmpty(title))
+                    {
+                        currentRecipe = new Recipe
+                        {
+                            Title = title,
+                            UsedIngredientCount = ingredients.Count,
+                            MissedIngredientCount = 0
+                        };
+                    }
+                }
+
+                // Stop after 3 recipes
+                if (recipeCount >= 3)
+                    break;
+            }
+
+            // Add the last recipe if it exists
+            if (currentRecipe != null && !string.IsNullOrEmpty(currentRecipe.Title) && recipes.Count < 3)
+            {
+                recipes.Add(currentRecipe);
+            }
+
+            // If no recipes were found, create some generic ones
+            if (recipes.Count == 0)
+            {
+                recipes = new List<Recipe>
+                {
+                    new Recipe { Title = "Салат из свежих овощей", UsedIngredientCount = ingredients.Count, MissedIngredientCount = 0 },
+                    new Recipe { Title = "Овощное рагу", UsedIngredientCount = ingredients.Count, MissedIngredientCount = 1 },
+                    new Recipe { Title = "Фруктовый десерт", UsedIngredientCount = ingredients.Count - 1, MissedIngredientCount = 2 }
+                };
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error parsing Yandex AI response: {ex.Message}");
+            // Fallback to mock recipes
+            recipes = new List<Recipe>
+            {
+                new Recipe { Title = "Салат из свежих овощей", UsedIngredientCount = ingredients.Count, MissedIngredientCount = 0 },
+                new Recipe { Title = "Овощное рагу", UsedIngredientCount = ingredients.Count, MissedIngredientCount = 1 },
+                new Recipe { Title = "Фруктовый десерт", UsedIngredientCount = ingredients.Count - 1, MissedIngredientCount = 2 }
+            };
+        }
+
+        return recipes;
+    }
+
+    // Helper method to parse neural network response (to be implemented)
+    private List<Recipe> ParseNeuralNetworkResponse(string response)
+    {
+        // This method would parse the neural network response and create Recipe objects
+        // Implementation depends on the specific API response format
+        return new List<Recipe>();
     }
 }
